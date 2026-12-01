@@ -1,12 +1,44 @@
 # cncjs-handwheel
 
-Bridge between CNCjs and a serial (USB or Bluetooth) ESP32 handwheel pendant. It runs on the same machine as CNCjs.
+A hardware handwheel (pendant) is the natural way to set up a machine: jog an axis by hand, touch off, move to a
+corner, start and stop the spindle, without reaching for the mouse or the touch screen. CNCjs has no built-in way to
+talk to such a device. Many handwheels are built to speak plain GCode over a serial link to a sender like Candle or
+Grbl directly, and cannot be used with CNCjs as they are. This project closes that gap, so a handwheel built for a
+GCode stream can drive a machine that is run from CNCjs, and show what the machine is doing on its own display.
 
-- pendant -> CNCjs: gcode lines, realtime commands, console log lines
-- CNCjs -> pendant: status lines (state, MPos, WPos, feed/spindle), about 10 per second
-- health and the pendant log as JSON on `http://127.0.0.1:8001` (for a CNCjs widget)
+It has two parts:
+
+- **The bridge**, a small Node app that runs on the same machine as CNCjs (for example a Raspberry Pi) and
+  talks to the handwheel over a serial port (USB or Bluetooth) and to CNCjs over its socket interface.
+  It is the only part that is needed.
+  - pendant -> CNCjs: gcode lines, realtime commands, console log lines. It merges jogs so the machine does not
+    build up a queue of moves, keeps the wheel's gcode out of a running job (see "Jobs and the pendant") and
+    notices when the wheel is unplugged or switched off.
+  - CNCjs -> pendant: status lines (state, MPos, WPos, feed/spindle), about 10 per second
+  - health and the pendant log as JSON on `http://127.0.0.1:8001`
+- **The widget**, an optional CNCjs [custom widget](#cncjs-widget) that shows the state of the handwheel, the bridge and
+  the link to CNCjs in the CNCjs UI, with a live tail of the handwheel's log.
 
 Requires Node 20 or newer and a CNCjs that uses socket.io 2.x (current CNCjs releases do).
+
+## Supported handwheels
+
+<p align="center" style="float: left; margin-right: 30px; margin-top: 10px"><img src="docs/images/handwheel.jpg" alt="The handwheel next to the machine" width="400"></p>
+
+The bridge works with any handwheel that talks to its host as a line-based serial device (USB serial or Bluetooth
+Classic SPP) and emits a **stream of GCode**: jog lines such as `G21G91X+10F2000`, other gcode, and the single-character
+realtime commands (`!`, `~`, `0x18`). Optionally it accepts a log line (`; text`) and a state line with the battery
+level (`[HW:bat=74,...]`) for the widget, and it sends the handwheel status lines it can show on a display. The exact
+lines are in [Pendant protocol](#pendant-protocol). A handwheel that already works with a GCode sender that sees the
+machine's serial port needs little or no change.
+
+The bridge was developed and tested for
+[CNC-Router-Handwheel](https://github.com/thor-schueler/CNC-Router-Handwheel), an ESP32
+based CNC router handwheel. It has axis and feed selectors, a rotary encoder, a
+set of buttons (home, zero, unlock, spindle, ...) and an emergency stop, shows work and machine position on a
+display, and connects by USB or Bluetooth.
+
+
 
 ## Install
 
@@ -180,9 +212,32 @@ started.
 ## CNCjs widget
 
 The package ships a small [custom widget](https://github.com/cncjs/cncjs-widget-boilerplate) for CNCjs (source in
-`widget/`, built output in `widget/dist`). Collapsed, it is one row: a handwheel icon coloured by the link state and a
-short status line. Expanded (fullscreen, or the button in the widget) it adds machine position, handwheel, CNCjs and
-jog statistics and a live tail of the handwheel log.
+`widget/`, built output in `widget/dist`). It shows the state of the whole chain, handwheel, bridge and CNCjs, at a
+glance, and the details when you need them.
+
+**Collapsed**, it is a header with a handwheel icon coloured by the link state, a title, the machine state and, when a
+handwheel is there, small counters: reconnects, errors and dropped lines (**Reconn|Err|Drop**) and jog commands in
+flight and held back (**In flight|Held**). Below that is one row with the link type (USB or Bluetooth), the battery
+level with the time to full or empty, and the handwheel's own status (**OK**, or **Check log** when it reports a
+problem). The three states:
+
+<div style="margin-left: 5%; width: 80%">
+
+| Handwheel disconnected | Handwheel  off | Handwheel connected |
+|---|---|---|
+| <p align="center"><img src="docs/images/widget-disconnected.png" alt="Handwheel disconnected" width="350"></p> | <p align="center"><img src="docs/images/widget-switched-off.png" alt="Handwheel switched off" width="350"></p> | <p align="center"><img src="docs/images/widget-connected.png" alt="Handwheel connected" width="350"></p> | 
+| Red. The bridge cannot open the handwheel's serial port: it is unplugged, out of Bluetooth range or off. There is nothing to count, so the counters and battery are blank. | Grey. The handwheel is plugged in but its power is off (see [Detecting a switched-off handwheel](#detecting-a-switched-off-handwheel)). The link type is still shown. | Green. The handwheel is connected, CNCjs is reachable and the machine port is open, with the battery, charging state and the counters. Amber if CNCjs or the machine port is not available. |
+
+</div>
+
+**Expanded** (fullscreen from the CNCjs widget menu, or the button in the widget) it adds cards for the machine
+(state, work position, feed and spindle), the connection (port, power, bridge version and uptime, last line in and out),
+the handwheel (free heap, stack warnings, reconnects, errors, dropped lines, status to the pendant), CNCjs (socket,
+machine port, device, controller, dropped commands) and jogging (sent and merged, discarded, in flight and held,
+cancels and stalls), and below them the handwheel log, a live tail of what the handwheel and the bridge report.
+
+<p align="center"><img src="docs/images/widget-expanded.png" alt="The expanded widget" width="60%"></p> 
+
 
 | Icon colour | Meaning |
 |---|---|
