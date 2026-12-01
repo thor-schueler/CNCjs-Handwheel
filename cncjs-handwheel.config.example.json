@@ -37,6 +37,7 @@
     "cancelSettleMs": 40,
     "echo": false
   },
+  "guard": { "duringJob": true },
   "http": { "enabled": true, "host": "127.0.0.1", "port": 8001 },
   "log": { "max": 500 }
 }
