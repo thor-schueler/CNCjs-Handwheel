@@ -21,6 +21,7 @@ const http = require('http');
 const { Command } = require('commander');
 const { SerialPort } = require('serialport');
 const connectToCncjs = require('../index');
+const guard = require('../lib/guard');
 const pkg = require('../package.json');
 
 const DEFAULT_CONFIG_FILE = path.join(os.homedir(), '.cncjs-handwheel.config');
@@ -88,6 +89,12 @@ const DEFAULTS = {
     //   'serialport:write' event, so a console widget can skip them (see README); it changes nothing else
     jog: { translate: true, maxInFlight: 4, stallMs: 2000, echo: false },
     
+    // duringJob: while a job is running or paused (CNCjs workflow state not idle) no gcode line from the pendant is sent
+    //   (jogs, button gcode, macros): CNCjs only holds the job, not its own queue, so a line sent during a pause would
+    //   run in the middle of the program after the resume. Real-time commands (! ~ ^X ? jog cancel) still go through.
+    //   M5 and M3 are turned into Grbl's real-time "toggle spindle stop" (0x9E), which works while the machine is in Hold
+    guard: { duringJob: true },
+
     // pendant console lines ("; ...") are kept here for the widget instead of being sent to Grbl
     log: { max: 500 },
 
@@ -205,7 +212,8 @@ const health = {
         reconnects: 0, errors: 0, lastError: null, logLines: 0, garbageLines: 0, strayLines: 0, link: null, info: null,
         powered: null, powerError: null }, // powered: null = unknown or not configured, true / false = switched on / off
     cncjs: { socketConnected: false, portOpen: false, port: cfg.cncjs.port, controllerType: cfg.cncjs.controllerType,
-        lastError: null, droppedCommands: 0 },
+        lastError: null, droppedCommands: 0, workflow: null },
+    guard: { dropped: 0, spindle: 0, lastAt: null },
     jog: { sent: 0, merged: 0, discarded: 0, stalls: 0, cancels: 0, inFlight: 0, held: false, lastAt: null },
     lastCommand: null
 };
@@ -266,19 +274,21 @@ const socket = connectToCncjs(cncOpts, (err) => {
 });
 
 socket.on('connect', () => { health.cncjs.socketConnected = true; });
-socket.on('disconnect', () => { health.cncjs.socketConnected = false; health.cncjs.portOpen = false; resetJogs(); });
+socket.on('disconnect', () => { health.cncjs.socketConnected = false; health.cncjs.portOpen = false; resetJogs(); setWorkflow(null); });
 socket.on('serialport:read', onControllerLine);
 socket.on('serialport:open', () => {
     if (!health.cncjs.portOpen) { lastWco = null; resetJogs(); } // a keepalive confirmation must not discard the work offset
     health.cncjs.portOpen = true;
     health.cncjs.lastError = null;
 });
-socket.on('serialport:close', () => { health.cncjs.portOpen = false; resetJogs(); });
+socket.on('serialport:close', () => { health.cncjs.portOpen = false; resetJogs(); setWorkflow(null); });
+socket.on('workflow:state', (state) => setWorkflow(typeof state === 'string' ? state : null));
 
 ['Grbl', 'Smoothie', 'TinyG'].forEach((type) => {
     let dumped = false;
     socket.on(type + ':state', (state) => {
         store.controller.state = state || {};
+        if (activeState() !== 'Hold') spindleStopped = false; // Grbl switches the spindle back on when the hold ends
         const wco = state && state.status && state.status.wco;
         if (wco) lastWco = wco;
         sendStatus(false); // forward changes right away (rate limited by status.minGapMs)
@@ -288,6 +298,84 @@ socket.on('serialport:close', () => { health.cncjs.portOpen = false; resetJogs()
 });
 
 socket.on('sender:status', (data) => { store.sender.status = data || {}; });
+
+// ---------------------------------------------------------------- job guard
+// CNCjs workflow state ('idle', 'running', 'paused'); null until CNCjs has told us. See lib/guard.js.
+let workflowState = null;
+let spindleStopped = false; // the spindle was stopped with 0x9E from here and not switched on again
+
+/**
+ * Records the CNCjs workflow state. When a job starts, a jog that is being held back is thrown away: it must
+ * not be released into the job.
+ *
+ * @param {?string} state - 'idle', 'running', 'paused' or null (not known)
+ * @returns {void}
+ */
+function setWorkflow(state) {
+    if (state === workflowState) return;
+    log('workflow state:', workflowState, '->', state);
+    workflowState = state;
+    health.cncjs.workflow = state;
+    if (state !== 'idle') discardHeldJog();
+    if (state === 'idle') spindleStopped = false;
+}
+
+/**
+ * @returns {?string} the Grbl state from the last status report, e.g. 'Hold', 'Run', 'Idle'
+ */
+function activeState() {
+    const st = store.controller.state && store.controller.state.status;
+    return (st && st.activeState) || null;
+}
+
+/**
+ * Tells whether the guard keeps gcode from the pendant out of the machine right now.
+ *
+ * @returns {boolean}
+ */
+const jobGuarded = () => cfg.guard.duringJob !== false && workflowState !== 'idle';
+
+let lastGuardNote = 0;
+/**
+ * Applies the decision of the job guard to a gcode line: drops it (told to the pendant and the widget log, at most
+ * once a second) or sends the real-time byte in its place.
+ *
+ * @param {string} line - the gcode line from the pendant
+ * @param {object} d - the decision from guard.decide()
+ * @returns {boolean} true if something was sent to the machine
+ */
+function applyGuard(line, d) {
+    if (d.action === 'realtime') {
+        if (!cncReady() || !socket.emit('write', cfg.cncjs.port, d.byte)) {
+            noteDropped('write', [d.what]);
+            sendToPendant('ERR:CNCJS_NOT_READY');
+            queueStatus();
+            return false;
+        }
+        spindleStopped = d.spindleStopped;
+        health.guard.spindle++;
+        health.lastCommand = { at: Date.now(), name: 'write', args: [d.what] };
+        log('pendant ->', d.what, '(real-time 0x9E) instead of', JSON.stringify(line));
+        answerCommand();
+        return true;
+    }
+    if (!d.quiet) {
+        health.guard.dropped++;
+        health.guard.lastAt = Date.now();
+    }
+    const now = Date.now();
+    if (!d.quiet && now - lastGuardNote >= 1000) {
+        lastGuardNote = now;
+        const text = line.replace(/[\x00-\x1f\x7f]/g, '');
+        console.warn('Dropped pendant gcode (' + d.reason + '): ' + text + ' [' + health.guard.dropped + ' dropped so far]');
+        addPendantLog('[' + d.reason + ', not sent] ' + text);
+        sendToPendant('ERR:JOB_ACTIVE');
+        queueStatus();
+    } else {
+        log('pendant -> dropped', JSON.stringify(line), '(' + d.reason + ')');
+    }
+    return false;
+}
 
 let lastWco = null; // Grbl 1.1 only reports MPos *or* WPos, plus WCO now and then: WPos = MPos - WCO
 /**
@@ -569,7 +657,8 @@ function onPendantLine(raw) {
         // stop means stop: jogs still held back must not fire after a feed hold or a reset
         if (raw === '!' || raw === '\x18') discardHeldJog();
         if (raw === '\x18') jog.inFlight = 0; // a soft reset flushes everything Grbl had not answered yet
-        return sendCommand(REALTIME[raw]);
+        // with a job on, ! and ~ pause and resume the job, so that the CNCjs workflow follows the machine
+        return sendCommand(guard.realtimeCommand(raw, workflowState));
     }
     // decode as UTF-8, drop ANSI colour codes, tabs -> spaces
     let line = Buffer.from(raw, 'binary').toString('utf8').replace(ANSI, '').replace(/\t/g, ' ').trim();
@@ -668,6 +757,10 @@ function writeGcode(line) {
  * @returns {boolean} true if the line was sent or held back
  */
 function sendGcodeLine(line) {
+    // without a connection the normal path answers with ERR:CNCJS_NOT_READY
+    const d = !cncReady() ? { action: 'pass' } : guard.decide(line, { enabled: cfg.guard.duringJob !== false, workflow: workflowState, activeState: activeState(),
+        controllerType: cfg.cncjs.controllerType, spindleStopped });
+    if (d.action !== 'pass') return applyGuard(line, d);
     const j = cfg.jog.maxInFlight > 0 ? parseJog(line) : null;
     if (j) return queueJog(j);
     flushJog(true);
@@ -707,6 +800,7 @@ function queueJog(j) {
 function flushJog(force) {
     const p = jog.pending;
     if (!p) return;
+    if (jobGuarded()) { discardHeldJog(); return; }
     if (!force && (cancelTimer || jog.inFlight >= cfg.jog.maxInFlight)) return;
     jog.pending = null;
     health.jog.held = false;
@@ -949,6 +1043,8 @@ const statusTimer = setInterval(() => sendStatus(false), Math.max(10, Math.min(1
 // ---------------------------------------------------------------- pendant serial link
 let pendantPort = null;
 let reconnectTimer = null;
+let downSince = null;               // when the pendant link was lost (null while it is up)
+const REAL_OUTAGE_MS = 10000;       // a link that was down this long was unplugged or switched off, not a glitch
 
 /**
  * Records a pendant serial error in the health data and prints it.
@@ -970,6 +1066,7 @@ function noteError(err) {
  */
 function scheduleReconnect() {
     if (shuttingDown || reconnectTimer) return;
+    if (downSince === null) downSince = Date.now();
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         health.pendant.reconnects++;
@@ -1108,6 +1205,14 @@ function openPendant() {
             port.set(lines, (setErr) => { if (setErr) noteError(setErr); });
         }
         health.pendant.connected = true;
+        // Every retry while the wheel was away counted as a reconnect and an error (hundreds after a night unplugged).
+        // After a real outage they say nothing about the link, so the rolling counters start over; short drops stay counted
+        // so a flapping link still shows. The totals since start are not touched.
+        if (downSince !== null && Date.now() - downSince >= REAL_OUTAGE_MS) {
+            recentEvents.reconnects.length = 0;
+            recentEvents.errors.length = 0;
+        }
+        downSince = null;
         health.pendant.link = detectLink(cfg.device.path);
         health.pendant.lastError = null;
         console.log('Pendant connected on ' + cfg.device.path);
@@ -1145,6 +1250,8 @@ function healthReport() {
             lastError: recentCount('errors') > 0 ? health.pendant.lastError : null
         },
         jog: Object.assign({}, health.jog, { lastAgeMs: age(health.jog.lastAt) }),
+        // gcode from the pendant kept out of the machine during a job; spindle = real-time spindle toggles sent instead of M3 / M5
+        guard: Object.assign({}, health.guard, { enabled: cfg.guard.duringJob !== false, lastAgeMs: age(health.guard.lastAt) }),
         lastCommand: health.lastCommand,
         status: snapshot()
     };

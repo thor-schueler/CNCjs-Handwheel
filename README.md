@@ -139,6 +139,7 @@ Start from `cncjs-handwheel.config.example.json`.
 | `jog.cancelSettleMs` | wait between emptying the CNCjs feeder queue and sending the Grbl jog cancel (default 40 ms, see "Jog cancel") |
 | `jog.stallMs` | if the controller acknowledges nothing for this long (default 2000), the unanswered lines are assumed lost: the bridge prints a warning, counts a stall and starts counting afresh |
 | `jog.echo` | tag jog lines with `{echo: false}` as context (default `false`; other gcode is not tagged). CNCjs passes it on in its `serialport:write` event, so a console widget can hide the `feeder> $J=...` echo. Stock CNCjs ignores it (see "Quieting the CNCjs console") |
+| `guard.duringJob` | `true` (default): while a job is running or paused (or its state is not known yet) no gcode line from the pendant is sent, see "Jobs and the pendant" |
 | `http` | health endpoint (`enabled`, `host`, `port`) |
 | `log.max` | pendant log lines kept for the widget |
 
@@ -264,7 +265,7 @@ Pendant to bridge:
 | Line | Effect |
 |---|---|
 | `G21G91X+10F2000` | jog (sent as `$J=...`); any other line that looks like gcode (words such as `G10 L20 P1 Z15.05`, a Grbl `$` command, a CNCjs `%` line) is sent to the controller as gcode. Other text is not sent: it is shown in the widget's log as `[not gcode, not sent] ...` and counted (`pendant.strayLines`, and in `garbageLines`, the widget's Drop). Turn that off with `device.strictGcode: false` |
-| `!` / `~` / `^X` (0x18) | feed hold / cycle start / reset, each as a line of its own (reset at most once per 2 s) |
+| `!` / `~` / `^X` (0x18) | feed hold / cycle start / reset, each as a line of its own (reset at most once per 2 s). While a job is running `!` is sent as CNCjs `gcode:pause` and while it is paused `~` as `gcode:resume` (see "Jobs and the pendant"); otherwise they are `feedhold` and `cyclestart` |
 | `$X` | unlock; sent to CNCjs as its `unlock` command, because a gcode line is dropped by CNCjs while the machine is in Alarm |
 | `... ; comment` | as in gcode, everything after a `;` that is not at the start of the line is a comment: it is not sent, only the part before it is the command. So `0x18; Reset the machine` is a reset and `$X; Unlock` an unlock. (A line that starts with `;` is a log entry) |
 | `0x85` (the single byte, as a line of its own) or `JOGCANCEL` | cancel the jog in progress (Grbl only), see "Jog cancel" below |
@@ -280,6 +281,7 @@ Bridge to pendant:
 | `<Idle\|MPos:x,y,z\|WPos:x,y,z\|FS:feed,spindle>` | status: at most about 3 per second, at least every 400 ms, and shortly after every command |
 | `<Disconnected>` | the bridge is up, but CNCjs or the CNC port is not |
 | `ERR:CNCJS_NOT_READY` | a command was dropped because the CNC port is not open |
+| `ERR:JOB_ACTIVE` | a gcode line was dropped because a job is running or paused (at most once a second), see "Jobs and the pendant" |
 | `PONG` | answer to `PING` |
 
 The status right after a command shows where the machine was at that moment; Grbl's `ok` only means the move was
@@ -368,6 +370,32 @@ Two other sources of console noise can be reduced from the bridge's side:
 - `client> ?` and the `<Jog|MPos...>` reply come from the status request the bridge sends after pendant commands.
   Set `status.pollAfterCommand` to `false`; CNCjs polls the controller by itself and the pendant still gets status lines.
 - The `ok` for every jog is echoed by CNCjs (`serialport:read`); only a console filter can hide those.
+
+## Jobs and the pendant
+
+When a job is paused in CNCjs only the job itself is held, not the queue that other commands go through. A jog, a button's
+gcode or a macro sent from the pendant during the pause is written to Grbl at once; Grbl does not run it before the job is
+resumed, and then it runs *between two program lines*. It also upsets the accounting of the sender (the `ok` of the injected
+line is counted for a program line) and, if it fails, pauses the job again with a misleading error.
+
+The bridge therefore follows the CNCjs workflow state (`workflow:state`: `idle`, `running`, `paused`) and, unless it is `idle`
+(or not known yet, for example just after a reconnect):
+
+- drops every gcode line from the pendant: jogs, button gcode, each line of a macro, `$X`. The pendant gets `ERR:JOB_ACTIVE`
+  (at most once a second), the widget's log shows `[a job is paused, not sent] ...`, and `/status` counts them under
+  `guard.dropped`;
+- lets the real-time commands through: `!`, `~`, `^X`, `?` and jog cancel. With a job on, `!` pauses the job (CNCjs `gcode:pause`) and `~` resumes a paused one (`gcode:resume`) instead of the plain `feedhold` / `cyclestart`, so the CNCjs workflow follows the machine, and an `M0` / `M6` pause can be continued from the pendant;
+- turns **`M5`** and **`M3`** into Grbl's real-time *toggle spindle stop* (`0x9E`) instead of sending them as gcode. Grbl
+  accepts that byte only while the machine is in **Hold** (a job paused with a feed hold); the spindle then stops, and
+  Grbl switches it on again by itself when the job is resumed. `M5` stops the spindle, `M3` (with or without `S`, which
+  cannot be applied) switches on again a spindle that the bridge stopped. Because `0x9E` is a toggle, a second `M5` and an
+  `M3` without a stop before are ignored. Outside Hold, and for controllers other than Grbl, they are dropped like other
+  gcode.
+
+`/status` shows the workflow state under `cncjs.workflow` and the counters under `guard` (`dropped`, `spindle`, `lastAgeMs`).
+`guard.duringJob: false` turns all this off. The byte is written through CNCjs (`write`); CNCjs sends a string, which a
+serial port encodes as UTF-8, so Grbl sees `0xC2 0x9E`. Grbl 1.1 ignores the extended-ASCII byte it does not know (`0xC2`) and
+acts on `0x9E`, as it does for the override buttons of CNCjs; check once on your machine.
 
 ## Jog cancel
 
