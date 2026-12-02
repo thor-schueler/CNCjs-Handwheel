@@ -33,3 +33,13 @@ test('loadConfig validates the power line settings', () => {
     assert.throws(() => loadConfig({ port: '/dev/x' }, { device: { power: { line: 'CTS', poweredWhen: 'x' } } }, NO_FILE), /poweredWhen/);
     assert.strictEqual(loadConfig({ port: '/dev/x' }, { device: { power: { line: 'CTS' } } }, NO_FILE).cfg.device.power.line, 'cts');
 });
+
+test('device.path may be a list in order of preference, or comma separated on the command line', () => {
+    let { cfg } = loadConfig({ port: '/dev/x' }, null, NO_FILE);
+    assert.deepStrictEqual(cfg.device.paths, ['/dev/pendant']);
+    ({ cfg } = loadConfig({ port: '/dev/x' }, { device: { path: ['/dev/pendant', '/dev/rfcomm0'] } }, NO_FILE));
+    assert.strictEqual(cfg.device.path, '/dev/pendant');
+    ({ cfg } = loadConfig({ port: '/dev/x', pendantPort: '/dev/a, /dev/b' }, null, NO_FILE));
+    assert.deepStrictEqual(cfg.device.paths, ['/dev/a', '/dev/b']);
+    assert.throws(() => loadConfig({ port: '/dev/x', pendantPort: ' , ' }, null, NO_FILE), /Missing pendant port/);
+});

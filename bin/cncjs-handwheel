@@ -32,7 +32,7 @@ program
     .option('--controller-type <type>', 'Grbl|Smoothie')
     .option('--socket-address <address>', 'CNCjs host')
     .option('--socket-port <port>', 'CNCjs port')
-    .option('--pendant-port <path>', 'serial port of the pendant')
+    .option('--pendant-port <path>', 'serial port of the pendant; several, comma separated, in order of preference')
     .option('--pendant-baudrate <baudrate>', 'baud rate of the pendant')
     .option('-v, --verbose', 'log pendant events and the commands sent to CNCjs')
     .option('--trace', 'also log all controller traffic (very noisy)')
