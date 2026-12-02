@@ -1,0 +1,134 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const createJog = require('../lib/jog');
+
+// A jog governor with its neighbours replaced by stubs: `sent` collects what would go to CNCjs.
+function setup(jogCfg, { guarded = false } = {}) {
+    const sent = [];
+    const ctx = {
+        cfg: { cncjs: { controllerType: 'Grbl' }, jog: Object.assign({ translate: true, maxInFlight: 2, stallMs: 2000, echo: false, cancelSettleMs: 5 }, jogCfg) },
+        health: { jog: { sent: 0, merged: 0, discarded: 0, stalls: 0, cancels: 0, inFlight: 0, held: false, lastAt: null } },
+        log: () => {},
+        cmd: { sendCommand: (...a) => { sent.push(a); return true; } },
+        jobGuard: { decide: () => ({ action: 'pass' }), apply: () => false, jobGuarded: () => guarded }
+    };
+    const jog = createJog(ctx);
+    return { ctx, jog, sent, h: ctx.health.jog };
+}
+const J = (axis, d, feed = 100) => '$J=G21G91' + axis + (d < 0 ? '' : '+') + d + 'F' + feed;
+const gcodes = (sent) => sent.filter((a) => a[0] === 'gcode').map((a) => a[1]);
+
+test('jogs go out until maxInFlight is reached, then they are held', () => {
+    const { jog, sent, h } = setup();
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('Y', 1));
+    jog.sendGcodeLine(J('Z', 1));
+    assert.strictEqual(gcodes(sent).length, 2);
+    assert.strictEqual(h.inFlight, 2);
+    assert.strictEqual(h.held, true);
+    jog.dispose();
+});
+
+test('held jogs on the same axis and feed are merged and sent when a reply frees a slot', () => {
+    const { jog, sent, h } = setup({ maxInFlight: 1 });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 2));
+    jog.sendGcodeLine(J('X', 3));
+    assert.strictEqual(h.merged, 1);
+    jog.onControllerLine('ok');
+    assert.deepStrictEqual(gcodes(sent), [J('X', 1), '$J=G21G91X+5F100']);
+    jog.dispose();
+});
+
+test('opposite held jogs cancel each other out', () => {
+    const { jog, sent, h } = setup({ maxInFlight: 1 });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 2));
+    jog.sendGcodeLine(J('X', -2));
+    jog.onControllerLine('ok');
+    assert.strictEqual(gcodes(sent).length, 1);
+    assert.strictEqual(h.held, false);
+    jog.dispose();
+});
+
+test('a jog on another axis replaces the held one, which counts as discarded', () => {
+    const { jog, h } = setup({ maxInFlight: 1 });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 2));
+    jog.sendGcodeLine(J('Y', 2));
+    assert.strictEqual(h.discarded, 1);
+    jog.dispose();
+});
+
+test('other gcode sends the held jog first, to keep the order', () => {
+    const { jog, sent } = setup({ maxInFlight: 1 });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 2));
+    jog.sendGcodeLine('M3 S1000');
+    assert.deepStrictEqual(gcodes(sent), [J('X', 1), J('X', 2), 'M3 S1000']);
+    jog.dispose();
+});
+
+test('jogs are sent with {echo: false} unless jog.echo is on, and $X goes as unlock', () => {
+    const quiet = setup();
+    quiet.jog.sendGcodeLine(J('X', 1));
+    assert.deepStrictEqual(quiet.sent[0], ['gcode', J('X', 1), { echo: false }]);
+    quiet.jog.sendGcodeLine('$X');
+    assert.deepStrictEqual(quiet.sent[1], ['unlock']);
+    quiet.jog.dispose();
+    const loud = setup({ echo: true });
+    loud.jog.sendGcodeLine(J('X', 1));
+    assert.deepStrictEqual(loud.sent[0], ['gcode', J('X', 1)]);
+    loud.jog.dispose();
+});
+
+test('with maxInFlight 0 nothing is merged or held', () => {
+    const { jog, sent, h } = setup({ maxInFlight: 0 });
+    for (let i = 0; i < 5; i++) jog.sendGcodeLine(J('X', 1));
+    assert.strictEqual(gcodes(sent).length, 5);
+    assert.strictEqual(h.held, false);
+    jog.dispose();
+});
+
+test('while a job is guarded a held jog is discarded and not released', () => {
+    const { jog, sent, h } = setup({ maxInFlight: 1 }, { guarded: true });
+    jog.state.inFlight = 1;
+    jog.sendGcodeLine(J('X', 1));
+    assert.strictEqual(gcodes(sent).length, 0);
+    assert.strictEqual(h.discarded, 1);
+    assert.strictEqual(h.held, false);
+    jog.dispose();
+});
+
+test('cancelJog discards the held jog, stops the feeder, then sends jogCancel after the settle time', async () => {
+    const { jog, sent, h } = setup({ maxInFlight: 1 });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 2));
+    assert.strictEqual(jog.cancelJog(), true);
+    assert.deepStrictEqual(sent.slice(-1)[0], ['feeder:stop']);
+    assert.strictEqual(h.inFlight, 0);
+    assert.strictEqual(h.held, false);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepStrictEqual(sent.slice(-1)[0], ['jogCancel']);
+    assert.strictEqual(h.cancels, 1);
+    jog.dispose();
+});
+
+test('cancelJog is ignored for controllers other than Grbl', () => {
+    const { ctx, jog, sent } = setup();
+    ctx.cfg.cncjs.controllerType = 'Smoothie';
+    assert.strictEqual(jog.cancelJog(), false);
+    assert.strictEqual(sent.length, 0);
+    jog.dispose();
+});
+
+test('resetJogs forgets in-flight lines and the held jog', () => {
+    const { jog, h } = setup({ maxInFlight: 1 });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 2));
+    jog.resetJogs();
+    assert.strictEqual(h.inFlight, 0);
+    assert.strictEqual(h.held, false);
+    jog.dispose();
+});

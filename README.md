@@ -379,6 +379,27 @@ the machine moves) tracks the move. If no line arrives for about 1 second, treat
 - **`$$` and `$I` output at start.** Normal: CNCjs queries the controller when a client opens the CNC port.
 - **No WPos.** Grbl reports the work offset only every 10-30 status reports; the first WPos can take a few seconds.
 
+## Source layout
+
+`bin/cncjs-handwheel` only reads the command line and starts the bridge. The rest is in `lib/`:
+
+| File | What it does |
+|---|---|
+| `bridge.js` | creates the parts below and connects them to the CNCjs socket events |
+| `config.js` | defaults, and how `~/.cncrc`, the config file and the command line are merged |
+| `protocol.js` | what a line from the pendant means: gcode or not, jog translation and splitting, the pendant's status report (no state) |
+| `pendant-input.js` | splits the serial stream into lines and handles each one |
+| `pendant-link.js` | the pendant's serial port: open, reconnect, write, power line |
+| `commands.js` | commands to CNCjs, and the answer to the pendant |
+| `jog.js` | the jog governor (merging, in-flight limit, cancel) |
+| `guard.js`, `job-guard.js` | the decisions of the job guard, and what is done with them |
+| `status.js`, `status-sender.js` | the status line (positions, format), and when it is sent |
+| `health.js`, `http.js` | counters, the pendant log, and the `/status` and `/log` endpoint |
+| `service.js` | `install-service` / `uninstall-service` |
+
+The parts do not import each other. They share one context object and call each other through it, which also lets the tests
+replace the neighbours of one part with stubs (see `test/jog.test.js`). `npm test` runs the tests, `npm run check` checks the syntax.
+
 ## Testing without hardware (pendant simulator)
 
 `tools/pendant-sim.js` emulates the handwheel on a serial port, so you can exercise the bridge from a dev machine (it lives in the repository only; it is not part of the npm package).
