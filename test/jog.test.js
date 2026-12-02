@@ -6,15 +6,17 @@ const createJog = require('../lib/jog');
 // A jog governor with its neighbours replaced by stubs: `sent` collects what would go to CNCjs.
 function setup(jogCfg, { guarded = false } = {}) {
     const sent = [];
+    const spindle = [];
     const ctx = {
         cfg: { cncjs: { controllerType: 'Grbl' }, jog: Object.assign({ translate: true, maxInFlight: 2, stallMs: 2000, echo: false, cancelSettleMs: 5 }, jogCfg) },
         health: { jog: { sent: 0, merged: 0, discarded: 0, stalls: 0, cancels: 0, inFlight: 0, held: false, lastAt: null } },
         log: () => {},
         cmd: { sendCommand: (...a) => { sent.push(a); return true; } },
+        status: { noteSpindle: (...a) => spindle.push(a) },
         jobGuard: { decide: () => ({ action: 'pass' }), apply: () => false, jobGuarded: () => guarded }
     };
     const jog = createJog(ctx);
-    return { ctx, jog, sent, h: ctx.health.jog };
+    return { ctx, jog, sent, spindle, h: ctx.health.jog };
 }
 const J = (axis, d, feed = 100) => '$J=G21G91' + axis + (d < 0 ? '' : '+') + d + 'F' + feed;
 const gcodes = (sent) => sent.filter((a) => a[0] === 'gcode').map((a) => a[1]);
@@ -130,5 +132,15 @@ test('resetJogs forgets in-flight lines and the held jog', () => {
     jog.resetJogs();
     assert.strictEqual(h.inFlight, 0);
     assert.strictEqual(h.held, false);
+    jog.dispose();
+});
+
+test('an M3 or M5 that goes out is noted for the status, other gcode is not', () => {
+    const { jog, spindle } = setup();
+    jog.sendGcodeLine('M5; Stop the spindle');
+    jog.sendGcodeLine('M3 S6000 ; Start the spindle');
+    jog.sendGcodeLine('G0 X1');
+    jog.sendGcodeLine('M4 S100');
+    assert.deepStrictEqual(spindle, [[false, 8000], [true, 8000]]);
     jog.dispose();
 });

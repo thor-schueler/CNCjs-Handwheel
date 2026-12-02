@@ -368,7 +368,7 @@ Bridge to pendant:
 
 | Line | Meaning |
 |---|---|
-| `<Idle\|MPos:x,y,z\|WPos:x,y,z\|FS:feed,spindle\|A:SF>` | status: at most about 3 per second, at least every 400 ms, and shortly after every command. `A:` lists what is switched on (S spindle clockwise, C counter clockwise, F flood, M mist; empty for nothing) and is left out until Grbl has reported it; a pendant can use it to keep a spindle toggle button in step with the machine |
+| `<Idle\|MPos:x,y,z\|WPos:x,y,z\|FS:feed,spindle\|A:SF>` | status: at most about 3 per second, at least every 400 ms, and shortly after every command. `A:` lists what is switched on (S spindle clockwise, C counter clockwise, F flood, M mist; empty for nothing) and is left out until Grbl has reported it. Grbl reports it only every few seconds, so after the bridge has switched the spindle itself (the real-time spindle stop during a hold, an `M3` or `M5` from the pendant) the spindle letters follow what the bridge did: at once, for 8 s after an M3/M5, and for as long as a stop from the pendant is in force. A pendant can use it to choose between its M3 and its M5 |
 | `<Disconnected>` | the bridge is up, but CNCjs or the CNC port is not |
 | `ERR:CNCJS_NOT_READY` | a command was dropped because the CNC port is not open |
 | `ERR:JOB_ACTIVE` | a gcode line was dropped because a job is running or paused (at most once a second), see "Jobs and the pendant" |
