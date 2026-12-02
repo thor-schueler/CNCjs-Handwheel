@@ -31,3 +31,13 @@ test('formatStatus leaves positions out while disconnected and writes JSON on re
     assert.strictEqual(j.t, 'status');
     assert.strictEqual(j.connected, false);
 });
+
+test('the accessory state is in the snapshot and in the Grbl line once known', () => {
+    const mk = (acc) => snapshot({ connected: true, controllerState: { status: { activeState: 'Idle', mpos: { x: 0, y: 0, z: 0 },
+        wpos: { x: 0, y: 0, z: 0 }, feedrate: 0, spindle: 0, accessoryState: acc } }, senderStatus: {} });
+    assert.strictEqual(mk(undefined).accessory, null);
+    assert.ok(!formatStatus(mk(undefined), cfg).includes('A:'));
+    assert.ok(formatStatus(mk('SF'), cfg).endsWith('|FS:0,0|A:SF>'));
+    assert.ok(formatStatus(mk(''), cfg).endsWith('|FS:0,0|A:>'));
+    assert.strictEqual(JSON.parse(formatStatus(mk('C'), { format: 'json', decimals: 3 })).accessory, 'C');
+});
