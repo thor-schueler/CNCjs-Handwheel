@@ -1,0 +1,33 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const { positions, snapshot, formatStatus } = require('../lib/status');
+
+const cfg = { format: 'grbl', decimals: 3 };
+
+test('positions derives the missing one from the work offset', () => {
+    assert.deepStrictEqual(positions({ mpos: { x: 10, y: 20, z: 5 }, wco: { x: 1, y: 2, z: 3 } }, null).wpos, { x: 9, y: 18, z: 2 });
+    assert.deepStrictEqual(positions({ wpos: { x: 9, y: 18, z: 2 } }, { x: 1, y: 2, z: 3 }).mpos, { x: 10, y: 20, z: 5 });
+    assert.deepStrictEqual(positions({ mpos: { x: 1, y: 1, z: 1 } }, null), { mpos: { x: 1, y: 1, z: 1 }, wpos: null });
+});
+
+test('snapshot of a disconnected bridge says Disconnected', () => {
+    const s = snapshot({ connected: false, controllerState: { status: { activeState: 'Idle' } }, senderStatus: {} });
+    assert.strictEqual(s.state, 'Disconnected');
+    assert.strictEqual(s.feed, null);
+});
+
+test('formatStatus writes the Grbl style line with the configured decimals', () => {
+    const s = snapshot({ connected: true, controllerState: { status: { activeState: 'Run', mpos: { x: 1, y: 2, z: 3 },
+        wpos: { x: 0.5, y: 0, z: -1 }, feedrate: 100, spindle: 6000 } }, senderStatus: {} });
+    assert.strictEqual(formatStatus(s, cfg), '<Run|MPos:1.000,2.000,3.000|WPos:0.500,0.000,-1.000|FS:100,6000>');
+    assert.strictEqual(formatStatus(s, { format: 'grbl', decimals: 1 }), '<Run|MPos:1.0,2.0,3.0|WPos:0.5,0.0,-1.0|FS:100,6000>');
+});
+
+test('formatStatus leaves positions out while disconnected and writes JSON on request', () => {
+    const off = snapshot({ connected: false, controllerState: {}, senderStatus: {} });
+    assert.strictEqual(formatStatus(off, cfg), '<Disconnected>');
+    const j = JSON.parse(formatStatus(off, { format: 'json', decimals: 3 }));
+    assert.strictEqual(j.t, 'status');
+    assert.strictEqual(j.connected, false);
+});
