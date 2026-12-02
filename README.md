@@ -120,7 +120,8 @@ for example the Arduino `BluetoothSerial` library. A BLE-only device does not wo
    `rfcomm bind 0 <mac> <channel>` at boot, and makes the bridge service start after it.
 
 4. **Point the bridge at the port.** In the config set `device.path` to `/dev/rfcomm0`, then
-   `sudo systemctl start cncjs-handwheel`.
+   `sudo systemctl start cncjs-handwheel`. To use USB when it is plugged in and Bluetooth otherwise, list both, see
+   [USB first, Bluetooth as fallback](#usb-first-bluetooth-as-fallback).
 
 ### Notes
 
@@ -132,6 +133,31 @@ for example the Arduino `BluetoothSerial` library. A BLE-only device does not wo
 - **No reset problem.** The USB auto-reset issue (see Troubleshooting) does not exist over Bluetooth; the udev rule
   and `--usb-port` are not needed.
 - **Removing:** `uninstall-service` stops both services and releases `/dev/rfcomm0`.
+
+### USB first, Bluetooth as fallback
+
+`device.path` can be a list in order of preference:
+
+```json
+{ "device": { "path": ["/dev/pendant", "/dev/rfcomm0"] } }
+```
+
+(On the command line: `--pendant-port /dev/pendant,/dev/rfcomm0`.) Whenever the bridge opens the pendant, it takes the first
+path in the list that exists. `/dev/pendant` is the udev link and only exists while the USB adapter is plugged in, so with
+the cable in, the bridge uses USB and never opens `/dev/rfcomm0`. The binding made by `install-service --bt-mac` does not
+connect by itself, so the pendant sees no Bluetooth client and keeps talking over USB. It only uses Bluetooth when it has a
+client.
+
+- **Unplugging USB:** the next retry finds `/dev/pendant` gone and opens `/dev/rfcomm0`.
+- **Plugging USB in again:** while the bridge is on a lower choice it looks every `device.preferMs` (default 5000,
+  0 = never) for a better one. When one appears it closes the Bluetooth port, which drops the Bluetooth connection (the
+  pendant would otherwise keep using it), and opens USB. This does not happen during a running or paused job, and it is not
+  counted as a reconnect.
+- **A port that exists but cannot be opened** (wrong permissions, say) is skipped for 30 seconds, so the bridge can still reach the fallback.
+- **A switched-off pendant** makes every Bluetooth open fail, slowly. After a failed open of anything but the first choice
+  the retry waits `device.fallbackRetryMs` (default 10000) instead of `device.reconnectMs`.
+- `/status` shows the port in use (`pendant.path`, `pendant.fallback`) and the widget shows its link type (USB or Bluetooth).
+- The modem-line power detection works over USB only. While on Bluetooth the bridge says once that it cannot read the line and leaves detection off.
 
 ### Troubleshooting Bluetooth
 
@@ -156,7 +182,8 @@ Start from `cncjs-handwheel.config.example.json`.
 | `cncjs.openTimeout`, `cncjs.maxOpenTries` | ms to wait for CNCjs to answer an open request (5000) and how many unanswered requests are tolerated before the connection to CNCjs is rebuilt (3) |
 | `cncjs.keepaliveMs` | the open request is repeated this often (30000, 0 = off) to verify that CNCjs still has the bridge attached; no answer rebuilds the connection |
 | `cncjs.reopenOnClose` | reopen the CNC port when it is closed behind the bridge's back, e.g. from the CNCjs UI (default `true`). Set `false` if you want the UI's Close to release the machine |
-| `device.path` | pendant serial port: `/dev/pendant` (USB, with the udev rule) or `/dev/rfcomm0` (Bluetooth) |
+| `device.path` | pendant serial port: `/dev/pendant` (USB, with the udev rule) or `/dev/rfcomm0` (Bluetooth). A list in order of preference, e.g. `["/dev/pendant", "/dev/rfcomm0"]`, uses the first one that exists, see [USB first, Bluetooth as fallback](#usb-first-bluetooth-as-fallback) |
+| `device.preferMs`, `device.fallbackRetryMs` | with a list in `device.path`: how often (ms) to look for a better port while on a lower choice, 0 = never (5000), and the retry delay after a failed open of a lower choice (10000) |
 | `device.baudRate`, `device.settleMs` | pendant baud rate; pendant input is ignored this long after opening |
 | `device.strictGcode` | `true` (default): only gcode-like lines from the pendant reach the controller, other text is shown in the widget log instead |
 | `device.send` | `false` (or `--no-pendant-send`): never write anything to the pendant, no status, `PONG` or `ERR`. Pendant to CNCjs keeps working. Useful when the firmware does not read from the serial port yet, or to rule the status stream out when debugging |
