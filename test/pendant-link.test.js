@@ -9,6 +9,7 @@ const { EventEmitter } = require('events');
 // A serial port that opens or fails on command, instead of the real thing.
 const opened = [];
 let failPaths = new Set();
+let signals = {};
 class FakePort extends EventEmitter {
     constructor(opts) {
         super();
@@ -25,7 +26,7 @@ class FakePort extends EventEmitter {
         });
     }
     close() { this.isOpen = false; setImmediate(() => this.emit('close')); }
-    get(cb) { cb(null, {}); }
+    get(cb) { cb(null, signals); }
     set(l, cb) { cb(null); }
     write(t, cb) { this.writes.push(t); cb && cb(null); }
 }
@@ -50,8 +51,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function make(extra = {}, workflow = 'idle') {
     opened.length = 0;
     failPaths = new Set();
+    signals = {};
     const cfg = { cncjs: { port: '/dev/x', controllerType: 'Grbl' }, device: Object.assign({ path: usb, paths: [usb, bt], baudRate: 115200, reconnectMs: 20, fallbackRetryMs: 80,
-        preferMs: 30, settleMs: 0, send: true, power: { line: null } }, extra) };
+        preferMs: 30, confirmLink: false, settleMs: 0, send: true, power: { line: null } }, extra) };
     const h = createHealth(cfg, () => {});
     const ctx = {
         cfg, health: h.health, shuttingDown: false, noteEvent: h.noteEvent, clearRecent: h.clearRecent,
@@ -147,3 +149,60 @@ test('a first choice that exists but cannot be opened does not keep the bridge f
 });
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+test('a Bluetooth port that comes and goes without the handwheel saying anything is neither announced nor counted', async () => {
+    const { ctx, link, h } = make({ preferMs: 0, confirmLink: true });
+    link.open();
+    for (let i = 0; i < 4; i++) {
+        await sleep(60);
+        assert.strictEqual(h.health.pendant.connected, false, 'not connected while nothing has come in');
+        assert.strictEqual(link.send('x'), false, 'nothing is written to a link that has not answered');
+        opened[opened.length - 1].isOpen = false;
+        opened[opened.length - 1].emit('close');
+        await sleep(100);
+    }
+    assert.ok(opened.length >= 3, 'it keeps trying: ' + opened.length);
+    assert.strictEqual(h.health.pendant.reconnects, 0);
+    assert.strictEqual(h.health.pendant.errors, 0);
+    stop(ctx, link);
+});
+
+test('the first line from the handwheel confirms a Bluetooth link; a drop after that is counted', async () => {
+    const got = [];
+    const { ctx, link, h } = make({ preferMs: 0, confirmLink: true });
+    ctx.input.onPendantData = (d) => got.push(String(d));
+    link.open();
+    await sleep(50);
+    assert.strictEqual(h.health.pendant.connected, false);
+    opened[0].emit('data', Buffer.from('[HW:bat=90'));           // half a line says nothing yet
+    assert.strictEqual(h.health.pendant.connected, false);
+    opened[0].emit('data', Buffer.from(',st=ok]\n'));
+    assert.strictEqual(h.health.pendant.connected, true);
+    assert.strictEqual(link.send('x'), true);
+    assert.strictEqual(got.length, 2, 'the data still reaches the input handler');
+    opened[0].isOpen = false;
+    opened[0].emit('close');
+    await sleep(80);
+    assert.strictEqual(h.health.pendant.reconnects, 1);
+    stop(ctx, link);
+});
+
+test('a Bluetooth first choice is held to the same rule; USB and confirmLink: false are announced at once', async () => {
+    const b = make({ paths: [bt], preferMs: 0, confirmLink: true });
+    b.link.open();
+    await sleep(40);
+    assert.strictEqual(b.h.health.pendant.connected, false);
+    stop(b.ctx, b.link);
+    const c = make({ paths: [bt], preferMs: 0, confirmLink: false });
+    c.link.open();
+    await sleep(40);
+    assert.strictEqual(c.h.health.pendant.connected, true);
+    stop(c.ctx, c.link);
+    fs.writeFileSync(usb, '');
+    const u = make({ preferMs: 0, confirmLink: true });
+    u.link.open();
+    await sleep(40);
+    assert.strictEqual(u.h.health.pendant.connected, true);
+    stop(u.ctx, u.link);
+    fs.unlinkSync(usb);
+});

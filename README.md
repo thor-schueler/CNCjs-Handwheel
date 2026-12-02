@@ -156,8 +156,15 @@ client.
 - **A port that exists but cannot be opened** (wrong permissions, say) is skipped for 30 seconds, so the bridge can still reach the fallback.
 - **A switched-off pendant** makes every Bluetooth open fail, slowly. After a failed open of anything but the first choice
   the retry waits `device.fallbackRetryMs` (default 10000) instead of `device.reconnectMs`.
+- **Bluetooth counts as connected only when the handwheel has answered.** A `/dev/rfcomm0` opens whether or not the handwheel is
+  in reach, and the kernel closes it a few seconds later when nobody is there; while the handwheel walks out of range it keeps
+  coming and going. The handwheel writes to Bluetooth only while it has a client, and sends a status report within about a second
+  of a client connecting. So for a port that is a Bluetooth one (an `rfcomm` device, first choice or not) the bridge logs
+  `Pendant connected on ...` and sends status only after the first line has come in from the handwheel. Attempts that never
+  get one are silent: not logged, not counted as reconnects, retried every `device.fallbackRetryMs`, and the outage is not over
+  until a link is confirmed. `device.confirmLink: false` switches this off. USB is announced as soon as it opens.
 - `/status` shows the port in use (`pendant.path`, `pendant.fallback`) and the widget shows its link type (USB or Bluetooth).
-- The modem-line power detection works over USB only. While on Bluetooth the bridge says once that it cannot read the line and leaves detection off.
+- The modem-line power detection is made for the USB adapter. Over Bluetooth the lines follow the rfcomm link, if the port has them at all; if reading them fails, the bridge says so once and leaves detection off.
 
 ### Troubleshooting Bluetooth
 
@@ -183,7 +190,8 @@ Start from `cncjs-handwheel.config.example.json`.
 | `cncjs.keepaliveMs` | the open request is repeated this often (30000, 0 = off) to verify that CNCjs still has the bridge attached; no answer rebuilds the connection |
 | `cncjs.reopenOnClose` | reopen the CNC port when it is closed behind the bridge's back, e.g. from the CNCjs UI (default `true`). Set `false` if you want the UI's Close to release the machine |
 | `device.path` | pendant serial port: `/dev/pendant` (USB, with the udev rule) or `/dev/rfcomm0` (Bluetooth). A list in order of preference, e.g. `["/dev/pendant", "/dev/rfcomm0"]`, uses the first one that exists, see [USB first, Bluetooth as fallback](#usb-first-bluetooth-as-fallback) |
-| `device.preferMs`, `device.fallbackRetryMs` | with a list in `device.path`: how often (ms) to look for a better port while on a lower choice, 0 = never (5000), and the retry delay after a failed open of a lower choice (10000) |
+| `device.preferMs`, `device.fallbackRetryMs` | with a list in `device.path`: how often (ms) to look for a better port while on a lower choice, 0 = never (5000), and the retry delay after a failed open of a lower choice or a Bluetooth port that did not answer (10000) |
+| `device.confirmLink` | `true`: a Bluetooth port counts as connected only after the handwheel has sent a line; `false`: as soon as it opens (default `true`) |
 | `device.baudRate`, `device.settleMs` | pendant baud rate; pendant input is ignored this long after opening |
 | `device.strictGcode` | `true` (default): only gcode-like lines from the pendant reach the controller, other text is shown in the widget log instead |
 | `device.send` | `false` (or `--no-pendant-send`): never write anything to the pendant, no status, `PONG` or `ERR`. Pendant to CNCjs keeps working. Useful when the firmware does not read from the serial port yet, or to rule the status stream out when debugging |
@@ -360,7 +368,7 @@ Bridge to pendant:
 
 | Line | Meaning |
 |---|---|
-| `<Idle\|MPos:x,y,z\|WPos:x,y,z\|FS:feed,spindle>` | status: at most about 3 per second, at least every 400 ms, and shortly after every command |
+| `<Idle\|MPos:x,y,z\|WPos:x,y,z\|FS:feed,spindle\|A:SF>` | status: at most about 3 per second, at least every 400 ms, and shortly after every command. `A:` lists what is switched on (S spindle clockwise, C counter clockwise, F flood, M mist; empty for nothing) and is left out until Grbl has reported it; a pendant can use it to keep a spindle toggle button in step with the machine |
 | `<Disconnected>` | the bridge is up, but CNCjs or the CNC port is not |
 | `ERR:CNCJS_NOT_READY` | a command was dropped because the CNC port is not open |
 | `ERR:JOB_ACTIVE` | a gcode line was dropped because a job is running or paused (at most once a second), see "Jobs and the pendant" |
