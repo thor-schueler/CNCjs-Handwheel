@@ -984,6 +984,42 @@ let lastLine = '';
 let lastStatusAt = 0;
 let statusQueued = false;
 
+// How evenly the status lines reach the pendant. The pendant treats a status older than about 1.5 s as lost, so a gap
+// that long is worth knowing about, and whether it comes from here (timer late, write refused) or from further down.
+const SLOW_STATUS_MS = 1000;        // a gap between two status lines longer than this is counted as slow
+const statusGap = { lastSentAt: null, lastMs: null, maxMs: 0, slow: 0, lastSlowAt: null, warnedAt: 0 };
+const slowStatusEvents = [];
+
+/**
+ * Records the time since the previous status line that went to the pendant. A gap only counts between two lines that
+ * were both written: a refused write (port closed, wheel off) starts the measurement over.
+ *
+ * @param {boolean} sent - whether the status line was written now
+ * @param {number} now - Date.now()
+ * @returns {void}
+ */
+function noteStatusSent(sent, now) {
+    if (!sent) { statusGap.lastSentAt = null; return; }
+    if (statusGap.lastSentAt !== null) {
+        const gap = now - statusGap.lastSentAt;
+        statusGap.lastMs = gap;
+        if (gap > statusGap.maxMs) statusGap.maxMs = gap;
+        if (gap > SLOW_STATUS_MS) {
+            statusGap.slow++;
+            statusGap.lastSlowAt = now;
+            slowStatusEvents.push(now);
+            if (slowStatusEvents.length > MAX_RECENT_EVENTS) slowStatusEvents.shift();
+            if (now - statusGap.warnedAt >= 5000) {   // at most one line per 5 s
+                statusGap.warnedAt = now;
+                const text = 'status to the pendant went out ' + gap + ' ms after the previous one';
+                console.warn('Handwheel: ' + text);
+                addPendantLog('[bridge] ' + text);
+            }
+        }
+    }
+    statusGap.lastSentAt = now;
+}
+
 /**
  * Sends the current status to the pendant if one is due: forced, at least every status.intervalMs,
  * when the values changed and status.minGapMs has passed, or when one was queued with queueStatus().
@@ -999,7 +1035,9 @@ function sendStatus(force) {
     const due = now - lastStatusAt >= cfg.status.intervalMs;
     const changed = line !== lastLine && gapOk;
     if (force || due || changed || (statusQueued && gapOk)) {
-        if (sendToPendant(line, changed)) {
+        const sent = sendToPendant(line, changed);
+        noteStatusSent(sent, now);
+        if (sent) {
             lastLine = line;
             lastStatusAt = now;
             statusQueued = false;
@@ -1252,6 +1290,14 @@ function healthReport() {
         jog: Object.assign({}, health.jog, { lastAgeMs: age(health.jog.lastAt) }),
         // gcode from the pendant kept out of the machine during a job; spindle = real-time spindle toggles sent instead of M3 / M5
         guard: Object.assign({}, health.guard, { enabled: cfg.guard.duringJob !== false, lastAgeMs: age(health.guard.lastAt) }),
+        // gaps between two status lines written to the pendant (ms); slow = longer than SLOW_STATUS_MS
+        statusGap: {
+            lastMs: statusGap.lastMs,
+            maxMs: statusGap.maxMs,
+            slow: statusGap.slow,
+            recentSlow: slowStatusEvents.filter((t) => t >= Date.now() - windowMs()).length,
+            lastSlowAgeMs: age(statusGap.lastSlowAt)
+        },
         lastCommand: health.lastCommand,
         status: snapshot()
     };
